@@ -151,21 +151,9 @@ export const initiatePayment = async (data: TransactionData): Promise<Transactio
   };
 };
 
-export const generateReceipt = async (transactionId: string): Promise<{ receiptUrl: string; reference: string }> => {
-  const { data, error } = await supabase.functions.invoke("generate-receipt", {
-    body: { transactionId },
-  });
-
-  if (error) {
-    console.error("Error generating receipt:", error);
-    throw new Error("Erreur lors de la génération du reçu");
-  }
-
-  return {
-    receiptUrl: data.receiptUrl,
-    reference: data.reference,
-  };
-};
+// generateReceipt() removed on 2026-08-10: the generate-receipt Edge Function
+// (unauthenticated, tied to the legacy transactions table) is being retired.
+// Real receipts will be reintroduced with the Sebpay integration.
 
 export const getTransactionByReference = async (reference: string) => {
   // Use the secure RPC function instead of direct table query

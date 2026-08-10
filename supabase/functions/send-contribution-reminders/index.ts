@@ -1,39 +1,118 @@
+// Tontine contribution reminders Edge Function (LOCAL REWRITE — NOT DEPLOYED)
+//
+// HISTORY
+//   The previous version of this function read AND wrote the legacy
+//   `contributions` table (SELECT pending + UPDATE status='overdue'), which
+//   violates two project rules: never touch the legacy table, and never
+//   duplicate the tontine cycle logic. It was undeployed from Production.
+//   This rewrite aligns it with the official tontine module.
+//
+// WHAT THIS DOES
+//   Sends email reminders for contributions of the NEW `tontine_contributions`
+//   table only:
+//     * upcoming reminders : due in 3 days or 1 day (status pending/partial)
+//     * overdue notices    : due_date strictly before the target date
+//                            (status pending/partial/overdue)
+//
+// SAFETY
+//   * READ-ONLY on tontine data: this function NEVER updates
+//     tontine_contributions (marking overdue is the exclusive job of
+//     run_daily_tontine_maintenance). It NEVER references the legacy
+//     `contributions` table.
+//   * Defaults to dryRun = TRUE: no email is sent and nothing is written
+//     unless the caller explicitly sends { "dryRun": false }.
+//   * Idempotent: each sent reminder is recorded in `contribution_reminders`
+//     (contribution_id + reminder_date + kind in message). A reminder already
+//     recorded as sent for the same contribution and date is skipped, so the
+//     function can be re-run safely the same day.
+//   * Auth: same model as run-tontine-daily-maintenance — a service caller
+//     presents either the legacy service role JWT (Authorization: Bearer) or
+//     a Supabase secret API key (apikey header); a normal user JWT is accepted
+//     only if the user has the admin or super_admin role, re-verified in the
+//     database. Publishable keys are never accepted. Secrets are never logged.
+//   * No scheduling: this file registers no cron. Deployment and scheduling
+//     require explicit manual validation (project rule).
+//
+// RETURNS (JSON)
+//   { dry_run, target_date, upcoming_count, overdue_count,
+//     emails_sent, skipped_already_sent, skipped_no_email, errors }
+
 import { serve } from "https://deno.land/std@0.190.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.49.1";
 
-const resendApiKey = Deno.env.get("RESEND_API_KEY");
 const supabaseUrl = Deno.env.get("SUPABASE_URL")!;
-const supabaseServiceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
+const serviceRoleKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
+const resendApiKey = Deno.env.get("RESEND_API_KEY");
+
+// New Supabase secret API keys (JSON object/array or bare string). Malformed
+// JSON is ignored safely; the raw value is never logged.
+const parseSecretKeys = (): Set<string> => {
+  const out = new Set<string>();
+  const raw = Deno.env.get("SUPABASE_SECRET_KEYS");
+  if (!raw) return out;
+  try {
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      for (const v of parsed) if (typeof v === "string" && v.length > 0) out.add(v);
+    } else if (parsed && typeof parsed === "object") {
+      for (const v of Object.values(parsed)) {
+        if (typeof v === "string" && v.length > 0) out.add(v);
+      }
+    } else if (typeof parsed === "string" && parsed.length > 0) {
+      out.add(parsed);
+    }
+  } catch (_e) {
+    // ignore
+  }
+  return out;
+};
+
+const secretKeys = parseSecretKeys();
+const serviceCredential = serviceRoleKey || (secretKeys.size > 0 ? [...secretKeys][0] : "");
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
 };
 
-interface Contribution {
-  id: string;
-  user_id: string;
-  amount: number;
-  status: string;
-  due_date: string;
-  notes: string | null;
-}
-
-const formatAmount = (amount: number): string => {
-  return amount.toLocaleString('fr-FR') + ' FCFA';
-};
-
-const formatDate = (dateStr: string): string => {
-  const date = new Date(dateStr);
-  return date.toLocaleDateString('fr-FR', { 
-    weekday: 'long', 
-    year: 'numeric', 
-    month: 'long', 
-    day: 'numeric' 
+const jsonResponse = (body: unknown, status: number): Response =>
+  new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json", ...corsHeaders },
   });
+
+const todayUtc = (): string => new Date().toISOString().split("T")[0];
+
+const addDays = (isoDate: string, days: number): string => {
+  const d = new Date(`${isoDate}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + days);
+  return d.toISOString().split("T")[0];
 };
 
-const sendEmail = async (to: string, subject: string, html: string): Promise<{ success: boolean; error?: string }> => {
+const daysBetween = (fromIso: string, toIso: string): number => {
+  const a = new Date(`${fromIso}T00:00:00Z`).getTime();
+  const b = new Date(`${toIso}T00:00:00Z`).getTime();
+  return Math.round((b - a) / 86_400_000);
+};
+
+const formatAmount = (amount: number): string =>
+  new Intl.NumberFormat("fr-FR").format(amount) + " FCFA";
+
+const formatDate = (isoDate: string): string =>
+  new Date(`${isoDate}T00:00:00Z`).toLocaleDateString("fr-FR", {
+    weekday: "long",
+    year: "numeric",
+    month: "long",
+    day: "numeric",
+    timeZone: "Africa/Douala",
+  });
+
+const sendEmail = async (
+  to: string,
+  subject: string,
+  html: string,
+): Promise<{ success: boolean; error?: string }> => {
+  if (!resendApiKey) return { success: false, error: "RESEND_API_KEY not configured" };
   try {
     const response = await fetch("https://api.resend.com/emails", {
       method: "POST",
@@ -48,321 +127,273 @@ const sendEmail = async (to: string, subject: string, html: string): Promise<{ s
         html,
       }),
     });
-
     if (!response.ok) {
-      const errorData = await response.json();
-      return { success: false, error: errorData.message || "Failed to send email" };
+      const errorData = await response.json().catch(() => ({}));
+      return { success: false, error: errorData.message || `HTTP ${response.status}` };
     }
-
     return { success: true };
   } catch (error) {
     return { success: false, error: error instanceof Error ? error.message : "Unknown error" };
   }
 };
 
+const emailShell = (headerBg: string, title: string, inner: string): string => `
+<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"></head>
+<body style="font-family:'Segoe UI',Tahoma,Geneva,Verdana,sans-serif;line-height:1.6;color:#333;max-width:600px;margin:0 auto;padding:20px;">
+  <div style="background:${headerBg};color:#fff;padding:30px;border-radius:10px 10px 0 0;text-align:center;">
+    <h1 style="margin:0;font-size:24px;">${title}</h1>
+  </div>
+  <div style="background:#f8fafc;padding:30px;border-radius:0 0 10px 10px;">
+    ${inner}
+    <p>Cordialement,<br><strong>L'équipe du Cercle des Titans</strong></p>
+  </div>
+  <div style="text-align:center;margin-top:30px;color:#64748b;font-size:12px;">
+    <p>© ${new Date().getFullYear()} Cercle des Titans. Tous droits réservés.</p>
+  </div>
+</body>
+</html>`;
+
 const generateUpcomingEmail = (
   firstName: string,
-  amount: number,
+  remaining: number,
   dueDate: string,
-  daysUntil: number
-): string => {
-  return `
-    <!DOCTYPE html>
-    <html>
-    <head>
-      <meta charset="utf-8">
-      <style>
-        body { font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; line-height: 1.6; color: #333; max-width: 600px; margin: 0 auto; padding: 20px; }
-        .header { background: linear-gradient(135deg, #1a365d 0%, #2563eb 100%); color: white; padding: 30px; border-radius: 10px 10px 0 0; text-align: center; }
-        .header h1 { margin: 0; font-size: 24px; }
-        .content { background: #f8fafc; padding: 30px; border-radius: 0 0 10px 10px; }
-        .highlight { background: #dbeafe; padding: 20px; border-radius: 8px; margin: 20px 0; border-left: 4px solid #2563eb; }
-        .amount { font-size: 28px; font-weight: bold; color: #1a365d; }
-        .date { color: #64748b; font-size: 14px; }
-        .footer { text-align: center; margin-top: 30px; color: #64748b; font-size: 12px; }
-      </style>
-    </head>
-    <body>
-      <div class="header">
-        <h1>🔔 Rappel de Cotisation</h1>
-      </div>
-      <div class="content">
-        <p>Bonjour <strong>${firstName}</strong>,</p>
-        <p>Ceci est un rappel amical concernant votre prochaine cotisation au <strong>Cercle des Titans</strong>.</p>
-        
-        <div class="highlight">
-          <p class="date">📅 Échéance : <strong>${formatDate(dueDate)}</strong></p>
-          <p>Montant à payer :</p>
-          <p class="amount">${formatAmount(amount)}</p>
-          <p style="color: #f59e0b; font-weight: 500;">⏰ Dans ${daysUntil} jour${daysUntil > 1 ? 's' : ''}</p>
-        </div>
-        
-        <p>Pensez à effectuer votre paiement avant la date d'échéance pour rester à jour dans vos cotisations.</p>
-        
-        <p>Pour toute question, n'hésitez pas à nous contacter.</p>
-        
-        <p>Cordialement,<br><strong>L'équipe du Cercle des Titans</strong></p>
-      </div>
-      <div class="footer">
-        <p>© ${new Date().getFullYear()} Cercle des Titans. Tous droits réservés.</p>
-      </div>
-    </body>
-    </html>
-  `;
-};
+  daysUntil: number,
+): string =>
+  emailShell(
+    "linear-gradient(135deg,#1a1a2e 0%,#2d2d44 100%)",
+    "🔔 Rappel de Cotisation",
+    `
+    <p>Bonjour <strong>${firstName}</strong>,</p>
+    <p>Ceci est un rappel amical concernant votre prochaine cotisation au <strong>Cercle des Titans</strong>.</p>
+    <div style="background:#dbeafe;padding:20px;border-radius:8px;margin:20px 0;border-left:4px solid #2563eb;">
+      <p style="color:#64748b;font-size:14px;">📅 Échéance : <strong>${formatDate(dueDate)}</strong></p>
+      <p>Montant restant à payer :</p>
+      <p style="font-size:28px;font-weight:bold;color:#1a365d;">${formatAmount(remaining)}</p>
+      <p style="color:#f59e0b;font-weight:500;">⏰ Dans ${daysUntil} jour${daysUntil > 1 ? "s" : ""}</p>
+    </div>
+    <p>Pensez à déclarer votre paiement depuis votre espace membre avant la date d'échéance.</p>`,
+  );
 
 const generateOverdueEmail = (
   firstName: string,
-  amount: number,
+  remaining: number,
   dueDate: string,
-  daysOverdue: number
-): string => {
-  return `
-    <!DOCTYPE html>
-    <html>
-    <head>
-      <meta charset="utf-8">
-      <style>
-        body { font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; line-height: 1.6; color: #333; max-width: 600px; margin: 0 auto; padding: 20px; }
-        .header { background: linear-gradient(135deg, #991b1b 0%, #dc2626 100%); color: white; padding: 30px; border-radius: 10px 10px 0 0; text-align: center; }
-        .header h1 { margin: 0; font-size: 24px; }
-        .content { background: #f8fafc; padding: 30px; border-radius: 0 0 10px 10px; }
-        .highlight { background: #fee2e2; padding: 20px; border-radius: 8px; margin: 20px 0; border-left: 4px solid #dc2626; }
-        .amount { font-size: 28px; font-weight: bold; color: #991b1b; }
-        .date { color: #64748b; font-size: 14px; }
-        .urgent { color: #dc2626; font-weight: bold; font-size: 16px; }
-        .footer { text-align: center; margin-top: 30px; color: #64748b; font-size: 12px; }
-      </style>
-    </head>
-    <body>
-      <div class="header">
-        <h1>⚠️ Cotisation en Retard</h1>
-      </div>
-      <div class="content">
-        <p>Bonjour <strong>${firstName}</strong>,</p>
-        <p>Nous vous informons que votre cotisation au <strong>Cercle des Titans</strong> est en retard de paiement.</p>
-        
-        <div class="highlight">
-          <p class="date">📅 Date d'échéance dépassée : <strong>${formatDate(dueDate)}</strong></p>
-          <p>Montant dû :</p>
-          <p class="amount">${formatAmount(amount)}</p>
-          <p class="urgent">🚨 En retard de ${daysOverdue} jour${daysOverdue > 1 ? 's' : ''}</p>
-        </div>
-        
-        <p>Nous vous prions de régulariser votre situation dans les plus brefs délais afin d'éviter toute pénalité.</p>
-        
-        <p>Si vous avez déjà effectué ce paiement, veuillez ignorer ce message. En cas de difficulté, contactez-nous pour trouver une solution ensemble.</p>
-        
-        <p>Cordialement,<br><strong>L'équipe du Cercle des Titans</strong></p>
-      </div>
-      <div class="footer">
-        <p>© ${new Date().getFullYear()} Cercle des Titans. Tous droits réservés.</p>
-      </div>
-    </body>
-    </html>
-  `;
-};
+  daysOverdue: number,
+): string =>
+  emailShell(
+    "linear-gradient(135deg,#991b1b 0%,#dc2626 100%)",
+    "⚠️ Cotisation en Retard",
+    `
+    <p>Bonjour <strong>${firstName}</strong>,</p>
+    <p>Votre cotisation au <strong>Cercle des Titans</strong> est en retard de paiement.</p>
+    <div style="background:#fee2e2;padding:20px;border-radius:8px;margin:20px 0;border-left:4px solid #dc2626;">
+      <p style="color:#64748b;font-size:14px;">📅 Échéance dépassée : <strong>${formatDate(dueDate)}</strong></p>
+      <p>Montant restant dû :</p>
+      <p style="font-size:28px;font-weight:bold;color:#991b1b;">${formatAmount(remaining)}</p>
+      <p style="color:#dc2626;font-weight:bold;">🚨 En retard de ${daysOverdue} jour${daysOverdue > 1 ? "s" : ""}</p>
+    </div>
+    <p>Si vous avez déjà déclaré ce paiement, il est peut-être en attente de validation — vous pouvez ignorer ce message. En cas de difficulté, contactez l'administration.</p>`,
+  );
+
+interface TontineContribution {
+  id: string;
+  user_id: string;
+  due_date: string;
+  expected_amount: number;
+  paid_amount: number;
+  status: string;
+}
 
 const handler = async (req: Request): Promise<Response> => {
-  // Handle CORS preflight requests
   if (req.method === "OPTIONS") {
     return new Response(null, { headers: corsHeaders });
   }
 
-  // Security: Verify service role key authentication
-  // This function should only be called by cron jobs or admins with the service key
-  const authHeader = req.headers.get("Authorization");
-  
-  if (!authHeader) {
-    console.error("No authorization header provided");
-    return new Response(
-      JSON.stringify({ error: "Unauthorized - Missing authorization header" }),
-      { status: 401, headers: { "Content-Type": "application/json", ...corsHeaders } }
-    );
+  // --- Authentication (same model as run-tontine-daily-maintenance) --------
+  const apiKeyHeader = req.headers.get("apikey") ?? "";
+  const authHeader = req.headers.get("Authorization") ?? "";
+  const bearer = authHeader.startsWith("Bearer ") ? authHeader.slice("Bearer ".length) : "";
+
+  let authorizedAsService = false;
+
+  if (apiKeyHeader && secretKeys.has(apiKeyHeader)) {
+    authorizedAsService = true;
+    console.log("Authorized: secret API key (apikey header)");
+  }
+  if (!authorizedAsService && bearer && serviceRoleKey && bearer === serviceRoleKey) {
+    authorizedAsService = true;
+    console.log("Authorized: legacy service role key (Bearer)");
+  }
+  if (!authorizedAsService) {
+    if (!bearer) return jsonResponse({ error: "Unauthorized - Missing credentials" }, 401);
+    if (!serviceCredential) return jsonResponse({ error: "Server configuration error" }, 500);
+
+    const authApiKey = Deno.env.get("SUPABASE_ANON_KEY") || apiKeyHeader;
+    if (!authApiKey) return jsonResponse({ error: "Server configuration error" }, 500);
+
+    const authClient = createClient(supabaseUrl, authApiKey);
+    const { data: { user }, error: authError } = await authClient.auth.getUser(bearer);
+    if (authError || !user) return jsonResponse({ error: "Unauthorized - Invalid token" }, 401);
+
+    const adminClient = createClient(supabaseUrl, serviceCredential);
+    const { data: roles, error: roleError } = await adminClient
+      .from("user_roles")
+      .select("role")
+      .eq("user_id", user.id)
+      .in("role", ["admin", "super_admin"])
+      .limit(1);
+    if (roleError) return jsonResponse({ error: "Server configuration error" }, 500);
+    if (!roles || roles.length === 0) {
+      return jsonResponse({ error: "Forbidden - Admin or super_admin required" }, 403);
+    }
+    console.log("Authorized: admin/super_admin user JWT:", user.id);
   }
 
-  // Extract token from Bearer header
-  const token = authHeader.replace("Bearer ", "");
-  
-  // Check if the token matches the service role key (for cron job access)
-  if (token !== supabaseServiceKey) {
-    // If not service key, verify it's an admin user
-    const supabaseWithUserToken = createClient(supabaseUrl, token);
-    const { data: { user }, error: authError } = await supabaseWithUserToken.auth.getUser();
-    
-    if (authError || !user) {
-      console.error("Invalid authentication token:", authError);
-      return new Response(
-        JSON.stringify({ error: "Unauthorized - Invalid token" }),
-        { status: 401, headers: { "Content-Type": "application/json", ...corsHeaders } }
-      );
+  if (!serviceCredential) return jsonResponse({ error: "Server configuration error" }, 500);
+
+  // --- Options (safe defaults) ----------------------------------------------
+  let dryRun = true;
+  let targetDate = todayUtc();
+  try {
+    if (req.method === "POST") {
+      const body = await req.json().catch(() => ({}));
+      if (typeof body?.dryRun === "boolean") dryRun = body.dryRun;
+      if (typeof body?.targetDate === "string" && /^\d{4}-\d{2}-\d{2}$/.test(body.targetDate)) {
+        targetDate = body.targetDate;
+      }
     }
-
-    // Check if user has admin role using service client
-    const supabase = createClient(supabaseUrl, supabaseServiceKey);
-    const { data: isAdmin, error: roleError } = await supabase.rpc('has_role', {
-      _user_id: user.id,
-      _role: 'admin'
-    });
-
-    if (roleError || !isAdmin) {
-      console.error("User is not an admin:", user.id);
-      return new Response(
-        JSON.stringify({ error: "Forbidden - Admin access required" }),
-        { status: 403, headers: { "Content-Type": "application/json", ...corsHeaders } }
-      );
-    }
-
-    console.log("Admin user authenticated:", user.id);
-  } else {
-    console.log("Service role key authenticated (cron job)");
+  } catch (_e) {
+    // keep safe defaults
   }
+
+  const inOneDay = addDays(targetDate, 1);
+  const inThreeDays = addDays(targetDate, 3);
 
   try {
-    console.log("Starting contribution reminder check...");
-    
-    const supabase = createClient(supabaseUrl, supabaseServiceKey);
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-    
-    const threeDaysFromNow = new Date(today);
-    threeDaysFromNow.setDate(threeDaysFromNow.getDate() + 3);
-    
-    const oneDayFromNow = new Date(today);
-    oneDayFromNow.setDate(oneDayFromNow.getDate() + 1);
-    
-    // Fetch pending contributions that are upcoming (3 days or 1 day)
-    const { data: upcomingContributions, error: upcomingError } = await supabase
-      .from('contributions')
-      .select('*')
-      .eq('status', 'pending')
-      .or(`due_date.eq.${threeDaysFromNow.toISOString().split('T')[0]},due_date.eq.${oneDayFromNow.toISOString().split('T')[0]}`);
-    
-    if (upcomingError) {
-      console.error("Error fetching upcoming contributions:", upcomingError);
-      throw upcomingError;
-    }
-    
-    // Fetch overdue contributions
-    const { data: overdueContributions, error: overdueError } = await supabase
-      .from('contributions')
-      .select('*')
-      .eq('status', 'pending')
-      .lt('due_date', today.toISOString().split('T')[0]);
-    
-    if (overdueError) {
-      console.error("Error fetching overdue contributions:", overdueError);
-      throw overdueError;
-    }
-    
-    console.log(`Found ${upcomingContributions?.length || 0} upcoming contributions`);
-    console.log(`Found ${overdueContributions?.length || 0} overdue contributions`);
-    
+    const supabase = createClient(supabaseUrl, serviceCredential);
+
+    // Upcoming: due in exactly 1 or 3 days, not settled. NEW TABLE ONLY.
+    const { data: upcoming, error: upcomingError } = await supabase
+      .from("tontine_contributions")
+      .select("id, user_id, due_date, expected_amount, paid_amount, status")
+      .in("status", ["pending", "partial"])
+      .in("due_date", [inOneDay, inThreeDays]);
+    if (upcomingError) throw upcomingError;
+
+    // Overdue: strictly past due, not settled. Status may already be
+    // 'overdue' (set by the maintenance runner) — we only notify, never write.
+    const { data: overdue, error: overdueError } = await supabase
+      .from("tontine_contributions")
+      .select("id, user_id, due_date, expected_amount, paid_amount, status")
+      .in("status", ["pending", "partial", "overdue"])
+      .lt("due_date", targetDate);
+    if (overdueError) throw overdueError;
+
+    console.log(`Upcoming: ${upcoming?.length ?? 0} | Overdue: ${overdue?.length ?? 0} | dryRun=${dryRun}`);
+
     const emailsSent: string[] = [];
     const errors: string[] = [];
-    
-    // Process upcoming contributions
-    for (const contribution of upcomingContributions || []) {
-      const { data: profile } = await supabase
-        .from('profiles')
-        .select('first_name, last_name, email, phone')
-        .eq('user_id', contribution.user_id)
-        .single();
-      
-      if (!profile?.email) {
-        console.log(`No email found for user ${contribution.user_id}`);
-        continue;
+    let skippedAlreadySent = 0;
+    let skippedNoEmail = 0;
+
+    const processBatch = async (batch: TontineContribution[], kind: "upcoming" | "overdue") => {
+      for (const contribution of batch) {
+        // Idempotence: skip if already sent for this contribution and date.
+        const { data: existing, error: existingError } = await supabase
+          .from("contribution_reminders")
+          .select("id")
+          .eq("contribution_id", contribution.id)
+          .eq("reminder_date", targetDate)
+          .eq("status", "sent")
+          .limit(1);
+        if (existingError) {
+          errors.push(`reminder lookup failed for ${contribution.id}: ${existingError.message}`);
+          continue;
+        }
+        if (existing && existing.length > 0) {
+          skippedAlreadySent++;
+          continue;
+        }
+
+        const { data: profile } = await supabase
+          .from("profiles")
+          .select("first_name, email")
+          .eq("user_id", contribution.user_id)
+          .single();
+        if (!profile?.email) {
+          skippedNoEmail++;
+          continue;
+        }
+
+        const remaining = Math.max(
+          0,
+          Number(contribution.expected_amount) - Number(contribution.paid_amount ?? 0),
+        );
+        if (remaining <= 0) continue;
+
+        const firstName = profile.first_name || "Membre";
+        let subject: string;
+        let html: string;
+        if (kind === "upcoming") {
+          const daysUntil = daysBetween(targetDate, contribution.due_date);
+          subject = `🔔 Rappel : cotisation à venir dans ${daysUntil} jour${daysUntil > 1 ? "s" : ""}`;
+          html = generateUpcomingEmail(firstName, remaining, contribution.due_date, daysUntil);
+        } else {
+          const daysOverdue = daysBetween(contribution.due_date, targetDate);
+          subject = `⚠️ Cotisation en retard de ${daysOverdue} jour${daysOverdue > 1 ? "s" : ""}`;
+          html = generateOverdueEmail(firstName, remaining, contribution.due_date, daysOverdue);
+        }
+
+        if (dryRun) {
+          console.log(`[DRY RUN] Would send "${subject}" for contribution ${contribution.id}`);
+          continue;
+        }
+
+        const result = await sendEmail(profile.email, subject, html);
+        if (!result.success) {
+          errors.push(`send failed for contribution ${contribution.id}: ${result.error}`);
+          continue;
+        }
+        emailsSent.push(contribution.id);
+
+        // Record the reminder for idempotence. Failure to record is reported
+        // but does not undo the email.
+        const { error: insertError } = await supabase.from("contribution_reminders").insert({
+          user_id: contribution.user_id,
+          contribution_id: contribution.id,
+          reminder_date: targetDate,
+          scheduled_at: new Date().toISOString(),
+          sent_at: new Date().toISOString(),
+          status: "sent",
+          message: `${kind}: ${subject}`,
+        });
+        if (insertError) {
+          errors.push(`reminder insert failed for ${contribution.id}: ${insertError.message}`);
+        }
       }
-      
-      const dueDate = new Date(contribution.due_date);
-      const daysUntil = Math.ceil((dueDate.getTime() - today.getTime()) / (1000 * 60 * 60 * 24));
-      
-      const result = await sendEmail(
-        profile.email,
-        `🔔 Rappel: Cotisation à venir dans ${daysUntil} jour${daysUntil > 1 ? 's' : ''}`,
-        generateUpcomingEmail(
-          profile.first_name || 'Membre',
-          contribution.amount,
-          contribution.due_date,
-          daysUntil
-        )
-      );
-      
-      if (result.success) {
-        console.log(`Reminder sent to ${profile.email} for contribution due in ${daysUntil} days`);
-        emailsSent.push(profile.email);
-      } else {
-        console.error(`Error sending email to ${profile.email}:`, result.error);
-        errors.push(`Failed to send to ${profile.email}: ${result.error}`);
-      }
-    }
-    
-    // Process overdue contributions
-    for (const contribution of overdueContributions || []) {
-      const { data: profile } = await supabase
-        .from('profiles')
-        .select('first_name, last_name, email, phone')
-        .eq('user_id', contribution.user_id)
-        .single();
-      
-      if (!profile?.email) {
-        console.log(`No email found for user ${contribution.user_id}`);
-        continue;
-      }
-      
-      const dueDate = new Date(contribution.due_date);
-      const daysOverdue = Math.ceil((today.getTime() - dueDate.getTime()) / (1000 * 60 * 60 * 24));
-      
-      // Update contribution status to overdue
-      await supabase
-        .from('contributions')
-        .update({ status: 'overdue' })
-        .eq('id', contribution.id);
-      
-      const result = await sendEmail(
-        profile.email,
-        `⚠️ Cotisation en retard de ${daysOverdue} jour${daysOverdue > 1 ? 's' : ''}`,
-        generateOverdueEmail(
-          profile.first_name || 'Membre',
-          contribution.amount,
-          contribution.due_date,
-          daysOverdue
-        )
-      );
-      
-      if (result.success) {
-        console.log(`Overdue notice sent to ${profile.email} (${daysOverdue} days late)`);
-        emailsSent.push(profile.email);
-      } else {
-        console.error(`Error sending overdue email to ${profile.email}:`, result.error);
-        errors.push(`Failed to send overdue to ${profile.email}: ${result.error}`);
-      }
-    }
-    
+    };
+
+    await processBatch((upcoming ?? []) as TontineContribution[], "upcoming");
+    await processBatch((overdue ?? []) as TontineContribution[], "overdue");
+
     const response = {
-      success: true,
-      upcomingCount: upcomingContributions?.length || 0,
-      overdueCount: overdueContributions?.length || 0,
-      emailsSent: emailsSent.length,
-      emails: emailsSent,
+      dry_run: dryRun,
+      target_date: targetDate,
+      upcoming_count: upcoming?.length ?? 0,
+      overdue_count: overdue?.length ?? 0,
+      emails_sent: emailsSent.length,
+      skipped_already_sent: skippedAlreadySent,
+      skipped_no_email: skippedNoEmail,
       errors: errors.length > 0 ? errors : undefined,
     };
-    
     console.log("Reminder job completed:", response);
-    
-    return new Response(JSON.stringify(response), {
-      status: 200,
-      headers: { "Content-Type": "application/json", ...corsHeaders },
-    });
+    return jsonResponse(response, 200);
   } catch (error) {
-    console.error("Error in send-contribution-reminders function:", error);
-    return new Response(
-      JSON.stringify({ error: error instanceof Error ? error.message : "Unknown error" }),
-      {
-        status: 500,
-        headers: { "Content-Type": "application/json", ...corsHeaders },
-      }
-    );
+    const message = error instanceof Error ? error.message : "Unknown error";
+    console.error("Error in send-contribution-reminders:", message);
+    return jsonResponse({ error: message }, 500);
   }
 };
 

@@ -11,7 +11,6 @@ import {
   PaymentMethod,
   PAYMENT_METHODS,
   initiatePayment,
-  generateReceipt,
   formatAmount,
   getSiteMaintenanceFee
 } from "@/lib/paymentService";
@@ -85,22 +84,13 @@ export default function PaymentModal({ isOpen, onClose, category }: PaymentModal
         paymentMethod: formData.paymentMethod,
       });
 
-      // Receipt generation must NOT block the result screen: try it, degrade gracefully.
-      let receiptUrl: string | undefined;
-      try {
-        const receiptResult = await generateReceipt(transactionResult.id);
-        receiptUrl = receiptResult.receiptUrl;
-      } catch (receiptError) {
-        console.error("Receipt generation failed:", receiptError);
-        toast.warning(
-          "Paiement enregistré. Le reçu n'a pas pu être généré, réessayez depuis la page de vérification."
-        );
-      }
-
+      // Receipt generation removed with the retirement of the generate-receipt
+      // Edge Function (security decision, 2026-08-10). Real receipts will be
+      // reintroduced with the Sebpay integration. PaymentResult handles the
+      // absence of receiptUrl gracefully (button simply not rendered).
       setResult({
         reference: transactionResult.reference,
         status: transactionResult.status,
-        receiptUrl,
         transactionId: transactionResult.transactionId,
       });
 
